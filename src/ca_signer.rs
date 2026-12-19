@@ -1,11 +1,13 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use openssl::asn1::{Asn1Integer, Asn1Time};
 use openssl::bn::BigNum;
 use openssl::hash::MessageDigest;
 use openssl::pkey::{Id, PKey, Private};
-use openssl::x509::extension::{BasicConstraints, ExtendedKeyUsage, KeyUsage};
-use openssl::x509::{X509Builder, X509NameBuilder, X509};
+use openssl::x509::extension::{
+    AuthorityKeyIdentifier, BasicConstraints, CrlNumber, ExtendedKeyUsage, KeyUsage,
+};
+use openssl::x509::{X509Builder, X509CrlBuilder, X509NameBuilder, X509RevokedBuilder, X509};
 use rcgen::{Issuer, KeyPair};
 
 use crate::store::Store;
@@ -224,87 +226,44 @@ fn rsa_sign_crl(
     validity_days: u32,
     crl_number: u64,
 ) -> Result<String> {
-    use foreign_types_shared::ForeignType;
-    use openssl_sys as ffi;
+    let now = Utc::now();
+    let this_update = Asn1Time::from_unix(now.timestamp())?;
+    let next_update =
+        Asn1Time::from_unix((now + chrono::Duration::days(validity_days as i64)).timestamp())?;
 
-    let now_ts = Utc::now().timestamp();
-    let next_ts = (Utc::now() + chrono::Duration::days(validity_days as i64)).timestamp();
-    let this_update = Asn1Time::from_unix(now_ts)?;
-    let next_update = Asn1Time::from_unix(next_ts)?;
+    let mut builder = X509CrlBuilder::new()?;
+    builder.set_issuer_name(ca_x509.subject_name())?;
+    builder.set_last_update(&this_update)?;
+    builder.set_next_update(&next_update)?;
 
-    unsafe {
-        let crl = ffi::X509_CRL_new();
-        if crl.is_null() {
-            bail!("X509_CRL_new failed");
-        }
-
-        // Version 2 (value 1)
-        ffi::X509_CRL_set_version(crl, 1);
-
-        // Issuer name from CA cert
-        let issuer = ffi::X509_get_subject_name(ca_x509.as_ptr() as *const _);
-        ffi::X509_CRL_set_issuer_name(crl, issuer);
-
-        // Timestamps
-        ffi::X509_CRL_set1_lastUpdate(crl, this_update.as_ptr());
-        ffi::X509_CRL_set1_nextUpdate(crl, next_update.as_ptr());
-
-        // Revoked entries
-        for entry in entries {
-            let rev = ffi::X509_REVOKED_new();
-            if rev.is_null() {
-                ffi::X509_CRL_free(crl);
-                bail!("X509_REVOKED_new failed");
-            }
-
-            let serial_bn = BigNum::from_slice(&entry.serial.to_be_bytes())?;
-            let serial_asn1 = Asn1Integer::from_bn(&serial_bn)?;
-            ffi::X509_REVOKED_set_serialNumber(rev, serial_asn1.as_ptr());
-
-            let rev_time = Asn1Time::from_unix(entry.revoked_at.timestamp())?;
-            ffi::X509_REVOKED_set_revocationDate(rev, rev_time.as_ptr());
-
-            // add0 transfers ownership of rev to the CRL
-            ffi::X509_CRL_add0_revoked(crl, rev);
-        }
-
-        // CRL number extension
-        let crl_num_bn = BigNum::from_slice(&crl_number.to_be_bytes())?;
-        let crl_num_asn1 = Asn1Integer::from_bn(&crl_num_bn)?;
-        ffi::X509_CRL_add1_ext_i2d(
-            crl,
-            ffi::NID_crl_number,
-            crl_num_asn1.as_ptr() as *mut _,
-            0,
-            // Inferred as c_ulong: 64-bit on unix LP64, 32-bit on Windows LLP64.
-            0,
-        );
-
-        ffi::X509_CRL_sort(crl);
-
-        // Sign
-        let signed = ffi::X509_CRL_sign(crl, ca_pkey.as_ptr(), MessageDigest::sha256().as_ptr());
-        if signed == 0 {
-            ffi::X509_CRL_free(crl);
-            bail!("X509_CRL_sign failed");
-        }
-
-        // Write to PEM via BIO
-        let bio = ffi::BIO_new(ffi::BIO_s_mem());
-        if bio.is_null() {
-            ffi::X509_CRL_free(crl);
-            bail!("BIO_new failed");
-        }
-
-        ffi::PEM_write_bio_X509_CRL(bio, crl);
-
-        let mut buf_ptr: *mut std::os::raw::c_char = std::ptr::null_mut();
-        let len = ffi::BIO_get_mem_data(bio, &mut buf_ptr);
-        let pem = std::slice::from_raw_parts(buf_ptr as *const u8, len as usize).to_vec();
-
-        ffi::BIO_free_all(bio);
-        ffi::X509_CRL_free(crl);
-
-        String::from_utf8(pem).context("CRL PEM was not valid UTF-8")
+    for entry in entries {
+        let serial_bn = BigNum::from_slice(&entry.serial.to_be_bytes())?;
+        let serial = Asn1Integer::from_bn(&serial_bn)?;
+        let revoked_at = Asn1Time::from_unix(entry.revoked_at.timestamp())?;
+        let mut revoked = X509RevokedBuilder::new()?;
+        revoked.set_serial_number(&serial)?;
+        revoked.set_revocation_date(&revoked_at)?;
+        builder.add_revoked(revoked.build())?;
     }
+
+    // RFC 5280 requires both; the builder refuses to finish without them.
+    // The key identifier is copied from the CA's subjectKeyIdentifier, and the
+    // CA's issuer and serial are used instead if it has none.
+    let dummy = X509Builder::new()?;
+    let ctx = dummy.x509v3_context(Some(ca_x509), None);
+    builder.append_extension(
+        AuthorityKeyIdentifier::new()
+            .keyid(false)
+            .issuer(false)
+            .build(&ctx)?,
+    )?;
+    builder.append_extension(
+        CrlNumber::new(BigNum::from_slice(&crl_number.to_be_bytes())?)?.build()?,
+    )?;
+
+    builder.sort()?;
+    builder.sign(ca_pkey, MessageDigest::sha256())?;
+    let crl = builder.build()?;
+
+    String::from_utf8(crl.to_pem()?).context("CRL PEM was not valid UTF-8")
 }

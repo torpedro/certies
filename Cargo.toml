@@ -21,11 +21,8 @@ vendored-openssl = ["openssl/vendored"]
 
 [dependencies]
 anyhow = "1"
-# Pinned to 0.1 on purpose: this must match the `foreign-types` version that
-# openssl 0.10 uses, so that `ForeignType` applies to openssl's types.
-foreign-types-shared = "0.1"
-openssl = "0.10"
-openssl-sys = "0.9"
+# 0.10.81 added X509CrlBuilder, used to sign CRLs for RSA CAs.
+openssl = "0.10.81"
 rpassword = "7"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
