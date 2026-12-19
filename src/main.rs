@@ -81,7 +81,13 @@ fn run_remote_store_command(command: Commands, remote: &str) -> Result<()> {
     match result {
         Ok(()) => {
             if should_upload {
-                upload_remote_store(&remote, &temp_root)?;
+                if let Err(err) = upload_remote_store(&remote, &temp_root) {
+                    // Keep the local copy: it may be the only up-to-date one.
+                    return Err(err.context(format!(
+                        "the updated store is kept locally at {}",
+                        temp_root.display()
+                    )));
+                }
             }
             let _ = std::fs::remove_dir_all(&temp_root);
             Ok(())
@@ -94,6 +100,9 @@ fn run_remote_store_command(command: Commands, remote: &str) -> Result<()> {
 }
 
 fn is_remote_store(value: &str) -> bool {
+    if store::is_windows_drive_path(value) {
+        return false;
+    }
     value.contains('@') || value.contains(':')
 }
 
@@ -105,10 +114,26 @@ fn parse_remote_store(value: &str) -> Result<RemoteStore> {
     if host.is_empty() || path.is_empty() {
         bail!("remote store must be in the form [user@]server[:/path]");
     }
+    if is_unsafe_remote_store_path(path) {
+        bail!(
+            "refusing remote store path {path:?}: the store directory is replaced on every \
+             change, so it must be a dedicated directory such as ~/.certies"
+        );
+    }
     Ok(RemoteStore {
         host: host.to_string(),
         path: path.to_string(),
     })
+}
+
+/// Paths the remote store must never be: the store directory is replaced
+/// wholesale on upload, so these would wipe a home or root directory.
+fn is_unsafe_remote_store_path(path: &str) -> bool {
+    let trimmed = path.trim_end_matches('/');
+    matches!(
+        trimmed,
+        "" | "~" | "." | ".." | "$HOME" | "/home" | "/root" | "/Users"
+    )
 }
 
 fn remote_temp_dir() -> Result<PathBuf> {
@@ -177,10 +202,7 @@ fn upload_remote_store(remote: &RemoteStore, local: &Path) -> Result<()> {
         bail!("{}", String::from_utf8_lossy(&archive.stderr).trim());
     }
 
-    let command = format!(
-        "rm -rf {path} && mkdir -p {path} && tar -C {path} -xf -",
-        path = remote_shell_path(&remote.path)
-    );
+    let command = upload_command(&remote.path);
     let mut child = Command::new("ssh")
         .arg(&remote.host)
         .arg(command)
@@ -202,6 +224,19 @@ fn upload_remote_store(remote: &RemoteStore, local: &Path) -> Result<()> {
             String::from_utf8_lossy(&output.stderr).trim()
         )
     }
+}
+
+/// Unpacks into a sibling directory first and swaps it in only once tar has
+/// succeeded, so a dropped connection never leaves the remote store missing.
+fn upload_command(path: &str) -> String {
+    let base = path.trim_end_matches('/');
+    let path = remote_shell_path(base);
+    let new = remote_shell_path(&format!("{base}.certies-new"));
+    let old = remote_shell_path(&format!("{base}.certies-old"));
+    format!(
+        "set -e; rm -rf {new} {old}; mkdir -p {new}; tar -C {new} -xf -; \
+         if test -e {path}; then mv {path} {old}; fi; mv {new} {path}; rm -rf {old}"
+    )
 }
 
 fn shell_quote(value: &str) -> String {
@@ -253,15 +288,16 @@ mod tests {
     }
 
     #[test]
-    fn windows_drive_paths_are_misread_as_remote() {
-        // KNOWN BUG: dispatch keys off a bare ':' , so a Windows absolute path
-        // parses as host "C" plus path "\\certies" and certies shells out to
-        // ssh instead of opening the local store. Windows is a supported CI
-        // target, so this is live. Pinned here; fixing it means teaching
-        // `is_remote_store` about drive letters (and UNC paths, below).
-        assert!(is_remote_store(r"C:\certies"));
-        assert_eq!(parse_remote_store(r"C:\certies").unwrap().host, "C");
-        assert_eq!(parse_remote_store(r"C:\certies").unwrap().path, r"\certies");
+    fn windows_drive_paths_are_local() {
+        for value in [r"C:\certies", "C:/certies", "d:", r"Z:\"] {
+            assert!(!is_remote_store(value), "{value} should be local");
+        }
+    }
+
+    #[test]
+    fn one_letter_hosts_with_a_path_are_still_remote() {
+        // "c:certies" is scp syntax for host "c", path "certies".
+        assert!(is_remote_store("c:certies"));
     }
 
     #[test]
@@ -297,6 +333,42 @@ mod tests {
     fn remote_rejects_an_empty_host_or_path() {
         assert!(parse_remote_store(":/srv/certies").is_err());
         assert!(parse_remote_store("server:").is_err());
+    }
+
+    #[test]
+    fn remote_rejects_paths_that_would_wipe_a_home_or_root_directory() {
+        for path in [
+            "~", "~/", "/", "//", ".", "..", "$HOME", "/home", "/root/", "/Users",
+        ] {
+            assert!(
+                parse_remote_store(&format!("server:{path}")).is_err(),
+                "{path} should be refused"
+            );
+        }
+        for path in ["~/.certies", "/srv/certies", "/home/me/certies", "certies"] {
+            assert!(
+                parse_remote_store(&format!("server:{path}")).is_ok(),
+                "{path} should be accepted"
+            );
+        }
+    }
+
+    // ── remote upload ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn upload_unpacks_beside_the_store_before_replacing_it() {
+        let command = upload_command("~/.certies/");
+        let unpack = command
+            .find("tar -C $HOME/'.certies.certies-new' -xf -")
+            .unwrap();
+        let swap = command
+            .find("mv $HOME/'.certies.certies-new' $HOME/'.certies'")
+            .unwrap();
+        assert!(command.starts_with("set -e;"), "{command}");
+        assert!(unpack < swap, "{command}");
+        // The live store is never deleted outright, only moved aside.
+        assert!(!command.contains("rm -rf $HOME/'.certies';"), "{command}");
+        assert!(!command.contains("rm -rf $HOME/'.certies' "), "{command}");
     }
 
     // ── shell quoting for the ssh command line ────────────────────────────────

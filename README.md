@@ -33,7 +33,7 @@ cargo install --path .
 
 ## Store layout
 
-All data is stored in `~/.certies/` by default. Every command accepts `--store <path>` to use a different local or remote location. Remote stores use SSH and can be passed as `[user@]server` or `[user@]server:/path`; if no remote path is supplied, `~/.certies` is used.
+All data is stored in `~/.certies/` by default. Every command accepts `--store <path>` to use a different local or remote location. Remote stores use SSH and can be passed as `[user@]server` or `[user@]server:/path`; if no remote path is supplied, `~/.certies` is used. A remote store must be a dedicated directory: it is replaced as a whole after every change, so paths such as `~` or `/` are refused.
 
 ```
 ~/.certies/
@@ -69,6 +69,10 @@ An initial (empty) CRL is generated automatically.
 ### `new`
 
 Issues a certificate for a client/device pair. Creates the directory `clients/<client>/<device>/` containing the key, certificate, and a PKCS#12 bundle.
+
+Client and device names may not be empty, start with `.`, or contain `/`, `\`, `:`, control characters or `.revoked-`.
+
+If the device's current certificate has been revoked, its files are moved to `clients/<client>/<device>.revoked-<serial>/` and a new certificate is issued. A device whose certificate is still valid must be revoked first.
 
 ```sh
 certies new alice laptop

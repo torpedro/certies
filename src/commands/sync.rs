@@ -9,7 +9,7 @@ use std::process::{Command, Stdio};
 use x509_parser::pem::parse_x509_pem;
 use x509_parser::prelude::*;
 
-use crate::store::Store;
+use crate::store::{is_windows_drive_path, Store};
 
 struct Remote {
     host: String,
@@ -135,6 +135,9 @@ pub fn run(source: Option<String>, target: String) -> Result<()> {
 }
 
 fn parse_target(value: &str) -> Result<Target> {
+    if is_windows_drive_path(value) || value.starts_with(r"\\") {
+        return Ok(Target::Local(PathBuf::from(value)));
+    }
     if value.contains(':') {
         return parse_remote(value).map(Target::Remote);
     }
@@ -743,21 +746,13 @@ mod tests {
     }
 
     #[test]
-    fn windows_drive_paths_are_misread_as_remote() {
-        // KNOWN BUG: `parse_target` tests for ':' *before* `looks_local`, so a
-        // Windows absolute path becomes host "C". Mirrors the same bug in
-        // `main.rs::is_remote_store`; both need to learn about drive letters.
-        let target = parse_target(r"C:\certies").unwrap();
-        assert_eq!(remote(&target).host, "C");
-        assert_eq!(remote(&target).path, r"\certies");
-    }
-
-    #[test]
-    fn unc_paths_fall_through_to_a_remote_hostname() {
-        // KNOWN BUG: no ':' and not an existing path, so a UNC share is taken
-        // for a hostname rather than a local directory.
-        let target = parse_target(r"\\server\share").unwrap();
-        assert_eq!(remote(&target).host, r"\\server\share");
+    fn windows_drive_and_unc_paths_are_local() {
+        for value in [r"C:\certies", "C:/certies", r"\\server\share"] {
+            assert!(
+                matches!(parse_target(value).unwrap(), Target::Local(_)),
+                "{value} should be local"
+            );
+        }
     }
 
     #[test]

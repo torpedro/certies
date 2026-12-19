@@ -6,10 +6,12 @@ use openssl::symm::Cipher;
 use openssl::x509::X509;
 use rcgen::KeyPair;
 use std::fs;
+use std::path::PathBuf;
 use time::Duration;
 
 use crate::ca_signer::CaSigner;
-use crate::store::Store;
+use crate::cert_reader;
+use crate::store::{validate_name, Store};
 
 pub fn run(
     store: &Store,
@@ -20,13 +22,11 @@ pub fn run(
     p12_password: Option<String>,
 ) -> Result<()> {
     store.require_initialized()?;
+    validate_name("client", &client)?;
+    validate_name("device", &device)?;
 
     let client_dir = store.client_dir(&client, &device);
-    if client_dir.exists() {
-        bail!("Certificate for {client}/{device} already exists. Revoke it first.");
-    }
-    fs::create_dir_all(&client_dir)
-        .with_context(|| format!("cannot create {}", client_dir.display()))?;
+    let archive = check_existing(store, &client, &device)?;
 
     let signer = CaSigner::load(store)?;
     let serial = store.take_next_serial()?;
@@ -87,18 +87,53 @@ pub fn run(
     let cert_path = client_dir.join(format!("{device}.crt"));
     let p12_path = client_dir.join(format!("{device}.p12"));
 
-    write_private_bytes(&key_path, &key_bytes)?;
-    fs::write(&cert_path, &cert_pem)
-        .with_context(|| format!("cannot write {}", cert_path.display()))?;
-    write_private_bytes(&p12_path, &p12_der)?;
-
     let expires = chrono::DateTime::from_timestamp(
         (time::OffsetDateTime::now_utc() + Duration::days(validity_days as i64)).unix_timestamp(),
         0,
     )
     .unwrap();
-    store.record_issued(&client, &device, serial, expires)?;
 
+    // Everything that can be prompted for or computed is done; only now touch
+    // the filesystem, and undo the device directory if any step fails so that
+    // a later `new` for the same device is not blocked by a half-written one.
+    if let Some(ref archive) = archive {
+        fs::rename(&client_dir, &archive.to).with_context(|| {
+            format!(
+                "cannot move {} to {}",
+                client_dir.display(),
+                archive.to.display()
+            )
+        })?;
+    } else if client_dir.exists() {
+        // Left empty by an earlier failed run; `check_existing` made sure.
+        fs::remove_dir(&client_dir)
+            .with_context(|| format!("cannot remove {}", client_dir.display()))?;
+    }
+
+    let written = (|| -> Result<()> {
+        fs::create_dir_all(&client_dir)
+            .with_context(|| format!("cannot create {}", client_dir.display()))?;
+        write_private_bytes(&key_path, &key_bytes)?;
+        fs::write(&cert_path, &cert_pem)
+            .with_context(|| format!("cannot write {}", cert_path.display()))?;
+        write_private_bytes(&p12_path, &p12_der)?;
+        store.record_issued(&client, &device, serial, expires)
+    })();
+    if let Err(err) = written {
+        let _ = fs::remove_dir_all(&client_dir);
+        if let Some(ref archive) = archive {
+            let _ = fs::rename(&archive.to, &client_dir);
+        }
+        return Err(err);
+    }
+
+    if let Some(ref archive) = archive {
+        println!(
+            "Moved revoked certificate #{} to {}",
+            archive.serial,
+            archive.to.display()
+        );
+    }
     println!("Certificate issued for {client}/{device}");
     println!("  Certificate: {}", cert_path.display());
     println!("  Private key: {}", key_path.display());
@@ -107,6 +142,58 @@ pub fn run(
     println!("  Valid until: {}", expires.format("%Y-%m-%d"));
 
     Ok(())
+}
+
+struct Archive {
+    serial: u64,
+    to: PathBuf,
+}
+
+/// Decides what to do with an existing directory for this device:
+/// - none: go ahead;
+/// - empty (left by an earlier failed run): go ahead, it will be replaced;
+/// - holding a revoked certificate: go ahead, moving it aside first;
+/// - anything else: refuse.
+fn check_existing(store: &Store, client: &str, device: &str) -> Result<Option<Archive>> {
+    let client_dir = store.client_dir(client, device);
+    if !client_dir.exists() {
+        return Ok(None);
+    }
+
+    let cert_path = client_dir.join(format!("{device}.crt"));
+    if !cert_path.exists() {
+        let is_empty = fs::read_dir(&client_dir)
+            .with_context(|| format!("cannot read {}", client_dir.display()))?
+            .next()
+            .is_none();
+        if is_empty {
+            return Ok(None);
+        }
+        bail!(
+            "{} holds files but no {device}.crt, probably from an interrupted run. \
+             Check it and remove it, then try again.",
+            client_dir.display()
+        );
+    }
+
+    let serial = cert_reader::read_client_serial(&cert_path)
+        .with_context(|| format!("cannot read serial from {}", cert_path.display()))?;
+    let revoked = store
+        .revoked_entries()?
+        .iter()
+        .any(|entry| entry.serial == serial);
+    if !revoked {
+        bail!("Certificate for {client}/{device} already exists. Revoke it first.");
+    }
+
+    let to = store.revoked_archive_dir(client, device, serial);
+    if to.exists() {
+        bail!(
+            "cannot archive revoked certificate: {} already exists",
+            to.display()
+        );
+    }
+    Ok(Some(Archive { serial, to }))
 }
 
 fn build_p12(

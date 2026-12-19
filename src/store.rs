@@ -40,6 +40,13 @@ impl Store {
         self.root.join("clients").join(client).join(device)
     }
 
+    pub fn revoked_archive_dir(&self, client: &str, device: &str, serial: u64) -> PathBuf {
+        self.root.join("clients").join(client).join(format!(
+            "{device}{REVOKED_ARCHIVE_MARKER}{}",
+            serial_to_hex(serial)
+        ))
+    }
+
     pub fn ca_key_path(&self) -> PathBuf {
         self.ca_dir().join("ca.key")
     }
@@ -191,6 +198,41 @@ impl Store {
         std::fs::read_to_string(self.ca_key_path()).context("cannot read CA private key")
     }
 }
+
+/// True for a Windows drive path such as `C:\certies`, `C:/certies` or `C:`.
+/// These contain a ':' but must never be taken for `server:/path`.
+pub fn is_windows_drive_path(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+/// Checks a client or device name before it is used as a directory name and
+/// written into index.txt.
+pub fn validate_name(kind: &str, name: &str) -> Result<()> {
+    if name.is_empty() {
+        bail!("{kind} name must not be empty");
+    }
+    if name.starts_with('.') {
+        bail!("{kind} name {name:?} must not start with '.'");
+    }
+    if let Some(c) = name
+        .chars()
+        .find(|c| c.is_control() || matches!(c, '/' | '\\' | ':'))
+    {
+        bail!("{kind} name {name:?} must not contain {c:?}");
+    }
+    if name.contains(REVOKED_ARCHIVE_MARKER) {
+        bail!("{kind} name {name:?} must not contain {REVOKED_ARCHIVE_MARKER:?}");
+    }
+    Ok(())
+}
+
+/// Infix of the directory a revoked device's files are moved to when it is
+/// issued a new certificate: `clients/<client>/<device>.revoked-<serial>`.
+pub const REVOKED_ARCHIVE_MARKER: &str = ".revoked-";
 
 pub fn serial_to_hex(serial: u64) -> String {
     format!("{serial:02X}")
@@ -617,5 +659,59 @@ mod tests {
         assert_eq!(entries[1].status, 'V');
         assert_eq!(entries[1].expires_at, expires);
         assert_eq!(entries[1].subject, "/CN=bob/phone");
+    }
+
+    // ── names and paths ──────────────────────────────────────────────────────
+
+    #[test]
+    fn validate_name_accepts_ordinary_names() {
+        for name in [
+            "alice",
+            "Bob Smith",
+            "laptop-2",
+            "ann@example.com",
+            "pixel_8",
+            "a.b",
+        ] {
+            assert!(validate_name("device", name).is_ok(), "{name}");
+        }
+    }
+
+    #[test]
+    fn validate_name_rejects_names_that_break_paths_or_index_txt() {
+        for name in [
+            "",
+            ".",
+            "..",
+            ".hidden",
+            "a/b",
+            "../x",
+            r"a\b",
+            "a:b",
+            "a\tb",
+            "a\nb",
+            "laptop.revoked-2",
+        ] {
+            assert!(validate_name("device", name).is_err(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn revoked_archive_dir_sits_beside_the_device() {
+        let store = Store::new(PathBuf::from("/s"));
+        assert_eq!(
+            store.revoked_archive_dir("alice", "laptop", 0x1A),
+            PathBuf::from("/s/clients/alice/laptop.revoked-1A")
+        );
+    }
+
+    #[test]
+    fn windows_drive_paths_are_recognised() {
+        for value in [r"C:\x", "C:/x", "z:", r"D:\"] {
+            assert!(is_windows_drive_path(value), "{value}");
+        }
+        for value in ["c:x", "server:/x", "1:/x", "C", "", "/x", "user@host:/x"] {
+            assert!(!is_windows_drive_path(value), "{value}");
+        }
     }
 }
